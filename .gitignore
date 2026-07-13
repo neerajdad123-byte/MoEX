@@ -1,0 +1,6 @@
+llama.cpp/
+*.part
+*.gguf
+build/
+*.o
+*.obj
