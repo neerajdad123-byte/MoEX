@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <cuda_runtime.h>  // cudaStream_t (header must be self-sufficient)
 
 namespace moex {
 

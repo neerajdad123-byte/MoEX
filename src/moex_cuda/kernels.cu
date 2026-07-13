@@ -36,53 +36,33 @@ __global__ void expert_gemm_kernel(const half* A, const uint8_t* W,
                                        half* C, int n_embd, int n_ff,
                                        float scale) {
     const int t  = blockIdx.x;          // token
-    const int j0 = blockIdx.y * 64;          // output tile
-    const int tid = threadIdx.x;
+    const int j  = blockIdx.y;               // output column (one CTA-lane per col)
+    if (j >= n_ff) return;
     const half* a = A + t * n_embd;
-    half* c = C + t * n_ff + j0;
+    half* c = C + t * n_ff + j;
+
+    // Q4_K_M layout (per 64-group block): [8 nibbles ...][scale:f16][min:f16].
+    // Weights are stored [n_ff, n_embd] (column-major-ish: each output
+    // column j has its own n_embd packed nibbles). Group = j/64.
+    const int group = j / 64;
+    const uint8_t* wq = W + (size_t)j * n_embd / 2;   // packed nibbles for col j
+    const half* sc = (const half*)(W + (size_t)n_embd * n_ff / 2)
+                          + group * 2;             // scale per group
 
     float acc = 0.f;
-    for (int i0 = tid; i0 < n_embd; i0 += blockDim.x) {
+    for (int i0 = 0; i0 < n_embd; ++i0) {
         const float av = __half2float(a[i0]);
-        // weight column j0..j0+63 share the same 64-group block
-        const int group = (j0) / 64;
-        const uint8_t* wq = W + (size_t)j0 * n_embd / 2 + (size_t)(i0 / 64) * (64 / 2) * 64
-                               + (i0 & 63) / 2;
-        const half* sc = (const half*)(W + (size_t)n_embd * n_ff / 2)
-                          + group * 2 + 0;
-        const half* mn = sc + 1;
-        #pragma unroll 8
-        for (int k = 0; k < 64; ++k) {
-            const int j = j0 + k;
-            if (j < n_ff) {
-                // dequant the k-th weight of this group/column
-                const int g = (j0 + k) / 64;
-                const uint8_t* wq2 = W + (size_t)(j0 + k) * n_embd / 2
-                                    + (size_t)(i0 / 64) * 32 + (i0 & 63) / 2;
-                const half* sc2 = (const half*)(W + (size_t)n_embd * n_ff / 2) + g * 2;
-                uint8_t nib = ((i0) & 1) ? (wq2[0] >> 4) : (wq2[0] & 0xF);
-                const float wv = __half2float(sc2[0]) * (float)nib + __half2float(sc2[1]);
-                acc += av * wv;
-            }
-        }
+        const int byte = i0 >> 1;
+        uint8_t nib = (i0 & 1) ? (wq[byte] >> 4) : (wq[byte] & 0xF);
+        const float wv = __half2float(sc[0]) * (float)nib + __half2float(sc[1]);
+        acc += av * wv;
     }
-    // warp reduce
-    __shared__ float sm[32];
-    sm[threadIdx.x % 32] = acc;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float s = acc;
-        for (int i = 16; i >= 1; i >>= 1) s += __shfl_down_sync(0xffffffff, s, i);
-        if (threadIdx.x == 0) {
-            const int j = j0;
-            if (j < n_ff) c[0] = __float2half(s * scale);
-        }
-    }
+    c[0] = __float2half(acc * scale);
 }
 
 void launch_expert_gemm(const GemmParams& p) {
-    dim3 grid(p.n_tokens, (p.n_ff + 63) / 64, 1);
-    dim3 blk(256, 1, 1);
+    dim3 grid(p.n_tokens, p.n_ff, 1);   // one CTA per (token, out-col)
+    dim3 blk(1, 1, 1);
     expert_gemm_kernel<<<grid, blk, 0, p.stream>>>(
         (const half*)p.A, (const uint8_t*)p.W, (half*)p.C,
         p.n_embd, p.n_ff, p.scale);
@@ -142,9 +122,10 @@ __global__ void flash_attn_kernel(const half* Q, const half* K,
     const half* k = K + h * n_kv * n_dim;
     const half* v = V + h * n_kv * n_dim;
     half* o = O + h * n_q * n_dim;
-    __shared__ half q_tile[64 * 128];
+    // Online-softmax FlashAttention-2 (causal, FP32 acc). One CTA per
+    // head; per-qi loops KV up to qi. n_dim <= 128 for Qwen3.
     for (int qi = 0; qi < n_q; ++qi) {
-        float acc[128];  // n_dim up to 128
+        float acc[128];  // n_dim <= 128 (static cap)
         #pragma unroll 32
         for (int d = 0; d < n_dim; ++d) acc[d] = 0.f;
         float maxv = -FLT_MAX, sum = 0.f;
@@ -155,11 +136,12 @@ __global__ void flash_attn_kernel(const half* Q, const half* K,
                 score += __half2float(q[qi * n_dim + d]) * __half2float(k[kv * n_dim + d]);
             score *= scale;
             const float m_new = fmaxf(maxv, score);
-            float w = expf(score - m_new);
-            sum = sum * expf(maxv - m_new) + w;
+            const float w = expf(score - m_new);
+            const float renorm = expf(maxv - m_new);
+            sum = sum * renorm + w;
             #pragma unroll 32
             for (int d = 0; d < n_dim; ++d)
-                acc[d] = acc[d] * expf(maxv - m_new) + w * __half2float(v[kv * n_dim + d]);
+                acc[d] = acc[d] * renorm + w * __half2float(v[kv * n_dim + d]);
             maxv = m_new;
         }
         #pragma unroll 32
